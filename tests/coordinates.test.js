@@ -222,3 +222,83 @@ test("emoji, fullwidth digits/hemispheres, CRLF with malformed DMS preserve exac
   assert.deepEqual(r.hits[1].value,{latitude:12.5,longitude:-145.25,format:"dms"});
   for(const h of r.hits) assert.equal(text.slice(h.start,h.end),h.raw);
 });
+test("issue #2: decimal comma never drops leading digits or silently changes value",()=>{
+  const h1=one("35,5°N 139°E");
+  assert.equal(h1.start,0);
+  assert.equal(h1.end,12);
+  assert.equal(h1.raw,"35,5°N 139°E");
+  assert.equal(h1.status,"review");
+  assert.equal(h1.value,null);
+  assert.deepEqual(h1.warnings,["AMBIGUOUS_GROUPING"]);
+
+  for(const input of [
+    "35,5°N 139,5°E",
+    "35,5°N, 139,5°E",
+    "-35,5°N 139°E",
+    "+35,5°S 139°E",
+    "N35,5 E139",
+    "北緯35,5度 東経139度",
+  ]){
+    const h=one(input);
+    assert.equal(h.start,0,input);
+    assert.equal(h.end,input.length,input);
+    assert.equal(h.raw,input,input);
+    assert.equal(h.status,"review",input);
+    assert.equal(h.value,null,input);
+    assert.ok(h.warnings.includes("AMBIGUOUS_GROUPING"),input+" got "+h.warnings);
+  }
+
+  for(const input of ["35.5°N, 139°E","35.5°N,139°E","35°N,139°E"]){
+    const h=one(input);
+    assert.equal(h.status,"parsed",input);
+  }
+  assert.deepEqual(one("139.75, 35.5").value,{latitude:35.5,longitude:139.75,format:"dd"});
+  const grp=one("35,5, 139,75");
+  assert.equal(grp.value,null);
+  assert.deepEqual(grp.warnings,["AMBIGUOUS_GROUPING"]);
+
+  const uni="📍e\u0301 35,5°N 139°E";
+  const uh=one(uni);
+  assert.equal(uh.raw,"35,5°N 139°E");
+  assert.equal(uh.start,uni.indexOf("35,5°N 139°E"));
+  assert.equal(uh.status,"review");
+  assert.equal(uh.value,null);
+});
+test("issue #1: out-of-range high-precision decimal strings are reviewed, trailing zeros pass",()=>{
+  for(const [input,order] of [
+    ["90.0000000000000001 N, 10 E","auto"],
+    ["90.0000000000000001 S, 10 E","auto"],
+    ["10 N, 180.0000000000000001 E","auto"],
+    ["10 N, 180.0000000000000001 W","auto"],
+    ["-90.0000000000000001, 10","latlon"],
+    ["90°00′00.0000000000000001″N 10E","auto"],
+  ]){
+    const h=one(input,{order});
+    assert.equal(h.raw,input,input);
+    assert.equal(h.status,"review",input);
+    assert.equal(h.value,null,input);
+    assert.ok(h.warnings.includes("OUT_OF_RANGE"),input+" got "+h.warnings);
+  }
+
+  for(const [input,lat,lon] of [
+    ["90.0000000000000000 N, 180.0000000000000000 E",90,180],
+    ["90.0000000000000000 S, 180.0000000000000000 W",-90,-180],
+    ["90°00′00.0000″N 180°00′00.0000″E",90,180],
+  ]){
+    const h=one(input);
+    assert.equal(h.status,"parsed",input);
+    assert.equal(h.value.latitude,lat,input);
+    assert.equal(h.value.longitude,lon,input);
+  }
+});
+
+test("opposite explicit axes separated by a comma remain a coordinate pair", () => {
+  for (const [input, latitude, longitude] of [
+    ["N35,139E",35,139], ["S35,139W",-35,-139], ["E139,35N",35,139],
+  ]) {
+    const hit = one(input);
+    assert.equal(hit.raw,input);
+    assert.equal(hit.status,"parsed",input);
+    assert.deepEqual(hit.value,{latitude,longitude,format:"dd"});
+  }
+});

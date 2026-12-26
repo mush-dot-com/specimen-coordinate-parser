@@ -32,9 +32,64 @@ function readAtom(raw, start) {
     hasSuffixDirection:/[NSEW]$/i.test(raw),
     signed:/^[+-]/.test(raw),
     integer:!degrees.includes("."),
+    degreesStr:degrees,
+    minuteStr:minute ?? null,
+    secondStr:second ?? null,
+    endsWithDigit:/\d$/.test(raw),
+    startsWithUnsignedDigit:/^\d/.test(raw),
     number:(direction ? NEGATIVE.has(direction) : degrees.startsWith("-")) && abs !== 0 ? -abs : abs,
     precision:second ? 2 : minute ? 1 : 0, warnings
   };
+}
+
+function compareDecimalMagnitude(decimalText, limit) {
+  const unsigned = decimalText.replace(/^[+-]/, "");
+  const [rawInt, frac = ""] = unsigned.split(".");
+  const intPart = rawInt.replace(/^0+(?=\d)/, "");
+  const limitStr = String(limit);
+  if (intPart.length !== limitStr.length) return intPart.length < limitStr.length ? -1 : 1;
+  if (intPart !== limitStr) return intPart < limitStr ? -1 : 1;
+  return /[1-9]/.test(frac) ? 1 : 0;
+}
+
+function atomInRange(atom, limit) {
+  if (!Number.isFinite(atom.number)) return false;
+  const cmp = compareDecimalMagnitude(atom.degreesStr, limit);
+  if (cmp > 0) return false;
+  if (cmp === 0 && atom.precision >= 1) {
+    return !/[1-9]/.test((atom.minuteStr || "") + (atom.secondStr || ""));
+  }
+  return true;
+}
+
+// Preserve decimal-comma candidates (e.g. "35,5°N" or "N35,5") as a single review atom
+// so a suffix like "5°N" is never silently emitted as a parsed coordinate.
+function collapseDecimalComma(atoms, s, text) {
+  const out = [];
+  for (let i=0; i<atoms.length; i++) {
+    const a = atoms[i], b = atoms[i+1];
+    if (b && s.slice(a.end, b.start) === "," && text[a.end] !== "、" &&
+        !(a.axis && b.axis && a.axis !== b.axis) &&
+        a.integer && a.precision === 0 && a.endsWithDigit && !a.hasSuffixDirection &&
+        b.integer && b.startsWithUnsignedDigit && (a.explicit || b.explicit)) {
+      out.push({
+        start:a.start, end:b.end, axis:a.axis ?? b.axis,
+        explicit:true,
+        hasDirection:a.hasDirection || b.hasDirection,
+        hasDegree:a.hasDegree || b.hasDegree,
+        hasSuffixDirection:b.hasSuffixDirection,
+        signed:a.signed, integer:false,
+        degreesStr:a.degreesStr, minuteStr:null, secondStr:null,
+        endsWithDigit:b.endsWithDigit, startsWithUnsignedDigit:a.startsWithUnsignedDigit,
+        number:NaN, precision:Math.max(a.precision, b.precision),
+        warnings:[...new Set([...a.warnings, ...b.warnings, "AMBIGUOUS_GROUPING"])],
+      });
+      i++;
+    } else {
+      out.push(a);
+    }
+  }
+  return out;
 }
 
 const commaGap = /^[\t \u00a0\u3000]*,[\t \u00a0\u3000]*$/u;
@@ -94,12 +149,12 @@ function collapseMalformedDms(atoms, s) {
 }
 
 function evaluate(a, b, order) {
-  const inRange = (n, limit) => Number.isFinite(n) && Math.abs(n) <= limit;
   const warnings = [...new Set([...(a.warnings), ...(b?.warnings || [])])];
   const review = (reasons, alternatives=[]) => ({status:"review",value:null,alternatives,warnings:reasons});
   if (warnings.includes("MALFORMED_DMS")) return review(warnings);
+  if (warnings.includes("AMBIGUOUS_GROUPING")) return review(b ? warnings : [...warnings,"INCOMPLETE_PAIR"]);
   if (!b) {
-    if (a.axis && !inRange(a.number,a.axis==="lat"?90:180)) warnings.push("OUT_OF_RANGE");
+    if (a.axis && !atomInRange(a,a.axis==="lat"?90:180)) warnings.push("OUT_OF_RANGE");
     return review([...warnings,"INCOMPLETE_PAIR"]);
   }
   if (a.axis && a.axis===b.axis) warnings.push("AXIS_CONFLICT");
@@ -111,7 +166,7 @@ function evaluate(a, b, order) {
     const [lat, lon] = orientation==="latlon" ? [a,b] : [b,a];
     if (lat.axis==="lon" || lon.axis==="lat") continue;
     if (!lat.axis && !lon.axis && order!=="auto" && orientation!==order) continue;
-    if (inRange(lat.number,90) && inRange(lon.number,180))
+    if (atomInRange(lat,90) && atomInRange(lon,180))
       candidates.push({latitude:lat.number, longitude:lon.number, format});
   }
   if (!candidates.length) return review(["OUT_OF_RANGE"]);
@@ -131,10 +186,11 @@ export function parseCoordinates(text, {order="auto"}={}) {
     const atom = readAtom(m[0],m.index);
     // Catalog prefixes and four-digit years are not an unmarked coordinate axis.
     const labelNumber = /(?:\bNo\.?|\b(?:ID|CAT|BOX)[-:#]?)\s*$/i.test(s.slice(Math.max(0,atom.start-12),atom.start));
-    if (!atom.explicit && (labelNumber || atom.integer && Math.abs(atom.number)>999)) continue;
+    const commaMarkedAfter = /^,\d+(?:[\t \u00a0\u3000]*(?:[°度]|[NSEW](?![A-Za-z])))/iu.test(s.slice(atom.end,atom.end+20)) && text[atom.end] !== "、";
+    if (!atom.explicit && !commaMarkedAfter && (labelNumber || atom.integer && Math.abs(atom.number)>999)) continue;
     rawAtoms.push(atom);
   }
-  const atoms = collapseMalformedDms(rawAtoms, s);
+  const atoms = collapseMalformedDms(collapseDecimalComma(rawAtoms, s, text), s);
   const hits = [];
   const append = (a,last,result) => hits.push({start:a.start,end:last.end,raw:text.slice(a.start,last.end),...result});
   for (let i=0; i<atoms.length; i++) {
